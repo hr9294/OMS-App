@@ -25,3 +25,8 @@ screenshots/
 # OS & IDE
 .DS_Store
 Thumbs.db
+
+# qOffice Data Boundary
+qOffice data/
+.qoffice_sync_state.json
+.qoffice_conflicts/
