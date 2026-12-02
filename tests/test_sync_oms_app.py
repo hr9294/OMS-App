@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import os
 import shutil
 import stat
@@ -340,6 +341,93 @@ class TestSyncOmsAppIntegration(unittest.TestCase):
         code_strict, out_strict = self._run_sync(strict=True, clones=[missing, non_git])
         self.assertEqual(code_strict, 1, msg=out_strict)
         self.assertIn("[MISSING ERROR]", out_strict)
+
+
+@unittest.skipUnless(sys.platform == "win32", "Batch wrapper tests require Windows cmd.exe")
+class TestSyncOmsAppBatchWrapper(unittest.TestCase):
+    def setUp(self):
+        self.tmp_dir = tempfile.mkdtemp(prefix="oms_bat_test_")
+        self.bat_path = os.path.join(self.tmp_dir, "sync_oms_app.bat")
+        shutil.copy2(os.path.join(REPO_ROOT, "sync_oms_app.bat"), self.bat_path)
+
+        stub_path = os.path.join(self.tmp_dir, "sync_oms_app.py")
+        with open(stub_path, "w", encoding="utf-8") as f:
+            f.write(
+                "import json, os, sys\n"
+                'print("ARGV_JSON:" + json.dumps(sys.argv[1:]))\n'
+                'sys.exit(int(os.environ.get("STUB_EXIT_CODE", "0")))\n'
+            )
+
+        self.env = os.environ.copy()
+        self.env.pop("SYNC_NO_PAUSE", None)
+        self.env.pop("STUB_EXIT_CODE", None)
+
+    def tearDown(self):
+        _rmtree(self.tmp_dir)
+
+    def _run_bat(self, args, extra_env=None):
+        env = self.env.copy()
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            ["cmd.exe", "/c", self.bat_path, *args],
+            cwd=self.tmp_dir,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+
+    def _extract_forwarded_argv(self, stdout: str):
+        for line in stdout.splitlines():
+            if line.startswith("ARGV_JSON:"):
+                return json.loads(line[len("ARGV_JSON:") :])
+        self.fail(f"ARGV_JSON marker not found in stdout:\n{stdout}")
+
+    def test_batch_wrapper_forwards_special_args_and_skips_pause_with_flag(self):
+        cases = [
+            ["-m", "test with spaces", "--dry-run", "--strict", "--no-pause"],
+            ["-m", "", "--dry-run", "--strict", "--no-pause"],
+            ["-m", "fix: A & B", "--dry-run", "--strict", "--no-pause"],
+            ["-m", "fix: urgent!", "--dry-run", "--strict", "--no-pause"],
+            ["-m", "a!b!c", "--dry-run", "--strict", "--no-pause"],
+        ]
+        for args in cases:
+            with self.subTest(args=args):
+                res = self._run_bat(args)
+                self.assertEqual(
+                    res.returncode,
+                    0,
+                    msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}",
+                )
+                self.assertNotIn("syntax of the command is incorrect", res.stderr.lower())
+                self.assertNotIn("press any key", res.stdout.lower())
+                self.assertEqual(self._extract_forwarded_argv(res.stdout), args)
+
+    def test_batch_wrapper_skips_pause_with_env_var(self):
+        args = ["-m", "env no pause", "--dry-run"]
+        res = self._run_bat(args, extra_env={"SYNC_NO_PAUSE": "1"})
+        self.assertEqual(res.returncode, 0, msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+        self.assertNotIn("press any key", res.stdout.lower())
+        self.assertEqual(self._extract_forwarded_argv(res.stdout), args)
+
+    def test_batch_wrapper_preserves_nonzero_exit_code(self):
+        for exit_code in (1, 2):
+            with self.subTest(exit_code=exit_code):
+                res = self._run_bat(
+                    ["-m", "failing run", "--no-pause"],
+                    extra_env={"STUB_EXIT_CODE": str(exit_code)},
+                )
+                self.assertEqual(
+                    res.returncode,
+                    exit_code,
+                    msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}",
+                )
+                self.assertNotIn("press any key", res.stdout.lower())
 
 
 if __name__ == "__main__":
